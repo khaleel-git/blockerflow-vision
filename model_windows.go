@@ -10,6 +10,7 @@ package main
 // positions below are counted from onnxruntime_c_api.h of ONNX Runtime 1.23.2 (ORT_API_VERSION 23).
 
 import (
+	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ const (
 	fnSetSessionGraphOptimizationLevel = 23
 	fnSetIntraOpNumThreads             = 24
 	fnSetInterOpNumThreads             = 25
+	fnSessionGetOutputCount            = 31
 	fnSessionGetInputName              = 36
 	fnSessionGetOutputName             = 37
 	fnCreateTensorWithDataAsOrtValue   = 49
@@ -115,18 +117,31 @@ func cPtr(p uintptr) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&
 
 func cBytes(s string) []byte { return append([]byte(s), 0) }
 
-// Model runs NudeNet on one 320 x 320 picture at a time. Not safe for concurrent use.
-type Model struct {
+//go:embed model/n017.onnx
+var n017 []byte
+
+// session is one loaded model with its input tensor over Go memory. Not safe for concurrent use.
+type session struct {
 	api     ort
-	env     uintptr
 	session uintptr
-	memory  uintptr
 	input   uintptr // OrtValue over data
 	data    []float32
 	shape   []int64
 	inName  []byte
 	outName []byte
-	Accel   byte
+}
+
+// Model runs NudeNet on one 320 x 320 picture at a time and, when asked (protocol 2), the second model.
+// Not safe for concurrent use.
+type Model struct {
+	api    ort
+	env    uintptr
+	memory uintptr
+	nude   *session
+	second *session
+	// secondErr is kept once loading the second model failed, so it is not tried on every request.
+	secondErr error
+	Accel     byte
 }
 
 // threads: four that sleep between runs, as on Android (device-measured: one thread was 2.5 times
@@ -135,7 +150,7 @@ func threads() int {
 	return max(1, min(4, runtime.NumCPU()/2))
 }
 
-// NewModel loads onnxruntime.dll and the embedded model on the CPU.
+// NewModel loads onnxruntime.dll and the embedded NudeNet model on the CPU.
 func NewModel() (*Model, error) {
 	path := LibraryPath()
 	if _, err := os.Stat(path); err != nil {
@@ -175,9 +190,20 @@ func (m *Model) open() error {
 	if err := a.call(fnCreateEnv, ortLoggingLevelError, uintptr(unsafe.Pointer(&logID[0])), uintptr(unsafe.Pointer(&m.env))); err != nil {
 		return err
 	}
+	if err := a.call(fnCreateCpuMemoryInfo, ortDeviceAllocator, ortMemTypeDefault, uintptr(unsafe.Pointer(&m.memory))); err != nil {
+		return err
+	}
+	var err error
+	m.nude, err = m.load(nudenet, Side, 0)
+	return err
+}
+
+// load creates a session for model, with a 1 x 3 x side x side float input, reading output number out.
+func (m *Model) load(model []byte, side int64, out int) (*session, error) {
+	a := m.api
 	var opts uintptr
 	if err := a.call(fnCreateSessionOptions, uintptr(unsafe.Pointer(&opts))); err != nil {
-		return err
+		return nil, err
 	}
 	defer a.release(fnReleaseSessionOptions, opts)
 	key, value := cBytes("session.intra_op.allow_spinning"), cBytes("0")
@@ -188,106 +214,167 @@ func (m *Model) open() error {
 		a.call(fnAddSessionConfigEntry, opts, uintptr(unsafe.Pointer(&key[0])), uintptr(unsafe.Pointer(&value[0]))),
 	} {
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := a.call(fnCreateSessionFromArray, m.env, uintptr(unsafe.Pointer(&nudenet[0])), uintptr(len(nudenet)), opts, uintptr(unsafe.Pointer(&m.session))); err != nil {
-		return err
+	s := &session{api: a}
+	if err := a.call(fnCreateSessionFromArray, m.env, uintptr(unsafe.Pointer(&model[0])), uintptr(len(model)), opts, uintptr(unsafe.Pointer(&s.session))); err != nil {
+		return nil, err
+	}
+	var count uintptr
+	if err := a.call(fnSessionGetOutputCount, s.session, uintptr(unsafe.Pointer(&count))); err != nil {
+		s.close()
+		return nil, err
+	}
+	if uintptr(out) >= count {
+		s.close()
+		return nil, fmt.Errorf("model has %d outputs, output %d wanted", count, out)
 	}
 	var err error
-	if m.inName, err = m.ioName(fnSessionGetInputName); err != nil {
-		return err
+	if s.inName, err = s.ioName(fnSessionGetInputName, 0); err == nil {
+		s.outName, err = s.ioName(fnSessionGetOutputName, out)
 	}
-	if m.outName, err = m.ioName(fnSessionGetOutputName); err != nil {
-		return err
+	if err != nil {
+		s.close()
+		return nil, err
 	}
-	if err := a.call(fnCreateCpuMemoryInfo, ortDeviceAllocator, ortMemTypeDefault, uintptr(unsafe.Pointer(&m.memory))); err != nil {
-		return err
+	s.data = make([]float32, 3*side*side)
+	s.shape = []int64{1, 3, side, side}
+	if err := a.call(fnCreateTensorWithDataAsOrtValue, m.memory,
+		uintptr(unsafe.Pointer(&s.data[0])), uintptr(len(s.data)*4),
+		uintptr(unsafe.Pointer(&s.shape[0])), uintptr(len(s.shape)), ortTensorFloat,
+		uintptr(unsafe.Pointer(&s.input))); err != nil {
+		s.close()
+		return nil, err
 	}
-	m.data = make([]float32, 3*Side*Side)
-	m.shape = []int64{1, 3, Side, Side}
-	return a.call(fnCreateTensorWithDataAsOrtValue, m.memory,
-		uintptr(unsafe.Pointer(&m.data[0])), uintptr(len(m.data)*4),
-		uintptr(unsafe.Pointer(&m.shape[0])), uintptr(len(m.shape)), ortTensorFloat,
-		uintptr(unsafe.Pointer(&m.input)))
+	return s, nil
 }
 
-// ioName reads the first input or output name, NUL-terminated, into Go memory.
-func (m *Model) ioName(fn int) ([]byte, error) {
+// ioName reads input or output number i's name, NUL-terminated, into Go memory.
+func (s *session) ioName(fn, i int) ([]byte, error) {
 	var alloc, name uintptr
-	if err := m.api.call(fnGetAllocatorWithDefaultOptions, uintptr(unsafe.Pointer(&alloc))); err != nil {
+	if err := s.api.call(fnGetAllocatorWithDefaultOptions, uintptr(unsafe.Pointer(&alloc))); err != nil {
 		return nil, err
 	}
-	if err := m.api.call(fn, m.session, 0, alloc, uintptr(unsafe.Pointer(&name))); err != nil {
+	if err := s.api.call(fn, s.session, uintptr(i), alloc, uintptr(unsafe.Pointer(&name))); err != nil {
 		return nil, err
 	}
-	s := cString(name)
-	m.api.call(fnAllocatorFree, alloc, name)
-	return cBytes(s), nil
+	n := cString(name)
+	s.api.call(fnAllocatorFree, alloc, name)
+	return cBytes(n), nil
 }
 
-// Score returns the best score each class reached anywhere in the picture, in Labels order.
-func (m *Model) Score(rgb []byte) ([]float32, error) {
-	if len(rgb) != RequestLen {
-		return nil, fmt.Errorf("picture has %d bytes, want %d", len(rgb), RequestLen)
-	}
-	toCHW(rgb, m.data)
-	a := m.api
-	inNames := []uintptr{uintptr(unsafe.Pointer(&m.inName[0]))}
-	outNames := []uintptr{uintptr(unsafe.Pointer(&m.outName[0]))}
-	inputs := []uintptr{m.input}
+// run runs the model on s.data and hands the chosen output's values and shape to read, which must not
+// keep them (ONNX Runtime frees them afterwards).
+func (s *session) run(read func(values []float32, dims []int64) error) error {
+	a := s.api
+	inNames := []uintptr{uintptr(unsafe.Pointer(&s.inName[0]))}
+	outNames := []uintptr{uintptr(unsafe.Pointer(&s.outName[0]))}
+	inputs := []uintptr{s.input}
 	outputs := []uintptr{0}
-	err := a.call(fnRun, m.session, 0,
+	err := a.call(fnRun, s.session, 0,
 		uintptr(unsafe.Pointer(&inNames[0])), uintptr(unsafe.Pointer(&inputs[0])), 1,
 		uintptr(unsafe.Pointer(&outNames[0])), 1, uintptr(unsafe.Pointer(&outputs[0])))
-	runtime.KeepAlive(m)
+	runtime.KeepAlive(s)
 	runtime.KeepAlive(inNames)
 	runtime.KeepAlive(outNames)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	out := outputs[0]
 	defer a.release(fnReleaseValue, out)
 
 	var info, count uintptr
 	if err := a.call(fnGetTensorTypeAndShape, out, uintptr(unsafe.Pointer(&info))); err != nil {
-		return nil, err
+		return err
 	}
 	defer a.release(fnReleaseTensorTypeAndShapeInfo, info)
 	if err := a.call(fnGetDimensionsCount, info, uintptr(unsafe.Pointer(&count))); err != nil {
-		return nil, err
+		return err
 	}
 	if count == 0 || count > 8 {
-		return nil, fmt.Errorf("output has %d dimensions", count)
+		return fmt.Errorf("output has %d dimensions", count)
 	}
 	dims := make([]int64, count)
 	if err := a.call(fnGetDimensions, info, uintptr(unsafe.Pointer(&dims[0])), count); err != nil {
-		return nil, err
+		return err
 	}
 	n := int64(1)
 	for _, d := range dims {
 		if d <= 0 {
-			return nil, fmt.Errorf("unexpected output shape %v", dims)
+			return fmt.Errorf("unexpected output shape %v", dims)
 		}
 		n *= d
 	}
 	var p uintptr
 	if err := a.call(fnGetTensorMutableData, out, uintptr(unsafe.Pointer(&p))); err != nil {
-		return nil, err
+		return err
 	}
-	values := unsafe.Slice((*float32)(cPtr(p)), n)
-	return MaxPerClass(values, dims, len(Labels))
+	return read(unsafe.Slice((*float32)(cPtr(p)), n), dims)
 }
 
-// Close releases the model.
+func (s *session) close() {
+	if s == nil {
+		return
+	}
+	s.api.release(fnReleaseValue, s.input)
+	s.api.release(fnReleaseSession, s.session)
+	s.input, s.session = 0, 0
+}
+
+// Score returns the best score each class reached anywhere in the picture, in Labels order (protocol 1).
+func (m *Model) Score(rgb []byte) ([]float32, error) {
+	scores, _, err := m.Look(rgb)
+	return scores, err
+}
+
+// Look returns the best score each class reached and, 4 values a class, the box where it did (protocol 2).
+func (m *Model) Look(rgb []byte) (scores, boxes []float32, err error) {
+	if len(rgb) != RequestLen {
+		return nil, nil, fmt.Errorf("picture has %d bytes, want %d", len(rgb), RequestLen)
+	}
+	toCHW(rgb, m.nude.data)
+	err = m.nude.run(func(values []float32, dims []int64) error {
+		var e error
+		scores, boxes, e = MaxPerClassWithBoxes(values, dims, len(Labels))
+		return e
+	})
+	return scores, boxes, err
+}
+
+// Second runs the second model on the same picture: safe, questionable, racy and explicit probabilities.
+// The model is loaded on the first request (most looks never need it).
+func (m *Model) Second(rgb []byte) ([]float32, error) {
+	if len(rgb) != RequestLen {
+		return nil, fmt.Errorf("picture has %d bytes, want %d", len(rgb), RequestLen)
+	}
+	if m.second == nil && m.secondErr == nil {
+		m.second, m.secondErr = m.load(n017, SecondSide, secondOutput)
+	}
+	if m.secondErr != nil {
+		return nil, fmt.Errorf("second model: %w", m.secondErr)
+	}
+	toSecondInput(rgb, m.second.data)
+	var p []float32
+	err := m.second.run(func(values []float32, dims []int64) error {
+		if len(values) != SecondClasses {
+			return fmt.Errorf("second model output shape %v, want %d values", dims, SecondClasses)
+		}
+		p = append([]float32(nil), values...)
+		return nil
+	})
+	return p, err
+}
+
+// Close releases the models.
 func (m *Model) Close() {
 	a := m.api
 	if a.table == 0 {
 		return
 	}
-	a.release(fnReleaseValue, m.input)
+	m.nude.close()
+	m.second.close()
 	a.release(fnReleaseMemoryInfo, m.memory)
-	a.release(fnReleaseSession, m.session)
 	a.release(fnReleaseEnv, m.env)
-	m.input, m.memory, m.session, m.env = 0, 0, 0, 0
+	m.nude, m.second, m.memory, m.env = nil, nil, 0, 0
 }

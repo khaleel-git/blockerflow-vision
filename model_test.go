@@ -140,3 +140,46 @@ func TestProgramEndToEnd(t *testing.T) {
 		t.Error("did not exit after its input closed")
 	}
 }
+
+// Protocol 2 on the real models (Windows): the look carries boxes inside the picture, and the second
+// model's four probabilities add up to about 1 for an ordinary portrait.
+func TestRealModelsAnswerProtocol2(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("protocol 2 runs on Windows")
+	}
+	libOrSkip(t)
+	m, err := NewModel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	v2, ok := any(m).(lookScorer)
+	if !ok {
+		t.Fatal("Model does not offer protocol 2")
+	}
+	req := portraitRequest(t)
+	scores, boxes, err := v2.Look(req)
+	if err != nil || len(scores) != len(Labels) || len(boxes) != 4*len(Labels) {
+		t.Fatalf("look: %d scores, %d boxes, %v", len(scores), len(boxes), err)
+	}
+	face := -1
+	for i, l := range Labels {
+		if l == "FACE_FEMALE" || l == "FACE_MALE" {
+			if face < 0 || scores[i] > scores[face] {
+				face = i
+			}
+		}
+	}
+	if cx, cy := boxes[4*face], boxes[4*face+1]; cx < 0 || cx > Side || cy < 0 || cy > Side {
+		t.Fatalf("face box centre (%v, %v) is outside the picture", cx, cy)
+	}
+	p, err := v2.Second(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := p[0] + p[1] + p[2] + p[3]
+	t.Logf("face %s %.2f box %v; second model sqrx %v", Labels[face], scores[face], boxes[4*face:4*face+4], p)
+	if sum < 0.98 || sum > 1.02 || p[3] > 0.2 {
+		t.Fatalf("second model on a portrait: %v (sum %v)", p, sum)
+	}
+}

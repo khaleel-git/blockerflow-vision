@@ -12,6 +12,11 @@ License (LICENSE) for more details.
 Third party parts:
 - model/nudenet_320n.onnx: NudeNet by notAI-tech (https://github.com/notAI-tech/NudeNet), AGPL-3.0.
   Trained with Ultralytics YOLOv8 (https://github.com/ultralytics/ultralytics), AGPL-3.0.
+- model/n017.onnx (Windows build, protocol 2): Wingman Jr. N017 picture classifier (MobileNetV4) from
+  wingman-jr-addon/model (https://github.com/wingman-jr-addon/model). Copyright 2026 Wingman Jr. contributors.
+  Apache License 2.0 (LICENSE-APACHE-2.0), provided "AS IS", without warranties. Changed: weights quantised to
+  8 bits (onnxruntime quantize_dynamic). Original sha256 e8059c407c3203a24e5c3044b2c4b382748e76ced14ee7c5cf0eaaa342c0d1ef,
+  shipped sha256 2fc19c6d50aba33a605fe1ee02eb2d59f0feb924fde0e62081b3da71ef0cf0aa.
 - github.com/yalue/onnxruntime_go (Mac build only): MIT. ONNX Runtime (loaded at run time, not included here): MIT.
   On Windows, ONNX Runtime's C API is called directly (model_windows.go); no third party Go code.
 - testdata/portrait.jpg: Albert Einstein, photograph by Oren Jack Turner, 1947, public domain

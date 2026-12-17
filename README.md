@@ -58,3 +58,17 @@ The program exits when its input closes. Diagnostics go to stderr.
 
 CoreML keeps the model it compiles in `~/Library/Caches/eu.khaleel.blockerflow/vision-coreml/<model hash>`, so starts
 after the first skip the compile (on an M4: 1.3 s the first time, 0.45 s after).
+
+## Protocol (version 2, Windows)
+
+Started with `--protocol 2` (Blockerflow for Windows 1.0.12 and later); without the flag the helper speaks
+version 1 above, unchanged. The hello is the same with version 2. Each request starts with one byte, its kind,
+followed by the same 320 x 320 RGB picture:
+
+- `L` (look): status, then 18 float32 scores and 18 x 4 float32 boxes: for each class the box (centre x,
+  centre y, width, height in model pixels) where it scored best. Blockerflow's context rules use them.
+- `S` (second opinion): status, then 4 float32, the probabilities of safe, questionable, racy and explicit
+  from a second model, **Wingman Jr. N017** (`model/n017.onnx`, Apache-2.0, 8-bit, loaded on the first `S`).
+  Blockerflow asks only about looks NudeNet is half sure of, so two models must agree before such a look counts.
+
+An error answers with status 1 and a message, as in version 1, and the helper carries on.

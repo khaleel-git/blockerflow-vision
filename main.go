@@ -15,7 +15,7 @@ func logf(format string, args ...any) {
 
 func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
-		fmt.Printf("blockerflow-vision protocol %d, NudeNet 320n v3.4-weights\n", Version)
+		fmt.Printf("blockerflow-vision protocol %d (2 with --protocol 2), NudeNet 320n v3.4-weights, Wingman Jr. N017\n", Version)
 		return
 	}
 	m, err := NewModel()
@@ -24,6 +24,21 @@ func main() {
 		os.Exit(1)
 	}
 	defer m.Close()
+	if len(os.Args) > 2 && os.Args[1] == "--protocol" && os.Args[2] == "2" {
+		v2, ok := any(m).(lookScorer)
+		if !ok {
+			logf("protocol 2 is not offered on this system")
+			os.Exit(2)
+		}
+		if err := writeHelloVersion(os.Stdout, Version2, m.Accel); err != nil {
+			os.Exit(1)
+		}
+		if err := serve2(os.Stdin, os.Stdout, v2); err != nil {
+			logf("%v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := writeHello(os.Stdout, m.Accel); err != nil {
 		os.Exit(1)
 	}
